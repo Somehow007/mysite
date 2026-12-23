@@ -3,6 +3,7 @@ package io.github.somehow.mysite.ragent.llm.rerank;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.somehow.mysite.ragent.config.RagProperties;
+import io.github.somehow.mysite.ragent.llm.LlmWebClientFactory;
 import io.github.somehow.mysite.ragent.usage.LlmUsageRecorder;
 import io.github.somehow.mysite.ragent.usage.TokenUsage;
 import io.github.somehow.mysite.ragent.usage.UsageContext;
@@ -57,7 +58,7 @@ public class BaiLianRerankProvider implements RerankService {
             return;
         }
         this.model = bailian.getRerankModel();
-        this.webClient = WebClient.builder()
+        this.webClient = LlmWebClientFactory.builder()
             .baseUrl("https://dashscope.aliyuncs.com")
             .defaultHeader("Authorization", "Bearer " + bailian.getApiKey())
             .defaultHeader("Content-Type", "application/json")

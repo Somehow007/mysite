@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.somehow.mysite.ragent.llm.LLMProvider;
 import io.github.somehow.mysite.ragent.llm.LLMService;
+import io.github.somehow.mysite.ragent.llm.LlmWebClientFactory;
 import io.github.somehow.mysite.ragent.llm.model.ChatMessage;
 import io.github.somehow.mysite.ragent.llm.model.ChatRequest;
 import io.github.somehow.mysite.ragent.usage.LlmUsageRecorder;
@@ -47,7 +48,7 @@ public abstract class AbstractOpenAiProvider implements LLMService {
         String url = baseUrl != null ? baseUrl : "";
         String key = apiKey != null ? apiKey : "";
         String m = model != null ? model : "";
-        WebClient wc = WebClient.builder()
+        WebClient wc = LlmWebClientFactory.builder()
                 .baseUrl(url)
                 .defaultHeader("Authorization", "Bearer " + key)
                 .defaultHeader("Content-Type", "application/json")

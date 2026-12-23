@@ -3,6 +3,7 @@ package io.github.somehow.mysite.ragent.llm.embedding;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.somehow.mysite.ragent.config.RagProperties;
+import io.github.somehow.mysite.ragent.llm.LlmWebClientFactory;
 import io.github.somehow.mysite.ragent.usage.LlmUsageRecorder;
 import io.github.somehow.mysite.ragent.usage.TokenUsage;
 import io.github.somehow.mysite.ragent.usage.UsageContext;
@@ -34,6 +35,11 @@ import java.util.Map;
 @Slf4j
 @Service
 public class BaiLianEmbeddingService implements EmbeddingService {
+
+    /** 网络层错误最大尝试次数（含首次）；HTTP 错误不重试 */
+    private static final int MAX_ATTEMPTS = 3;
+    /** 重试退避基数：第 n 次重试前睡 RETRY_BACKOFF_MS * n 毫秒 */
+    private static final long RETRY_BACKOFF_MS = 300;
 
     private volatile WebClient webClient;
     private volatile String model;
@@ -70,7 +76,7 @@ public class BaiLianEmbeddingService implements EmbeddingService {
         }
         this.model = bailian.getEmbeddingModel();
         this.dimensions = bailian.getEmbeddingDimension() != null ? bailian.getEmbeddingDimension() : 1024;
-        this.webClient = WebClient.builder()
+        this.webClient = LlmWebClientFactory.builder()
             .baseUrl(bailian.getBaseUrl())
             .defaultHeader("Authorization", "Bearer " + bailian.getApiKey())
             .defaultHeader("Content-Type", "application/json")
@@ -134,6 +140,10 @@ public class BaiLianEmbeddingService implements EmbeddingService {
     /**
      * 底层 HTTP 调用：POST /embeddings。
      * 返回的向量列表与输入文本列表顺序一一对应（API 保证）。
+     *
+     * 网络层错误重试最多 {@value #MAX_ATTEMPTS} 次：embedding 是幂等只读调用，
+     * 而复用僵尸连接被 RST（errno 104）是稀疏调用下的已知问题——失败后坏连接已被丢弃，
+     * 重试走新连接基本必成。HTTP 错误（4xx/5xx，响应已收到）不重试。
      */
     private List<float[]> callEmbeddingApi(List<String> inputs) {
         WebClient client = this.webClient;
@@ -141,38 +151,80 @@ public class BaiLianEmbeddingService implements EmbeddingService {
         if (client == null || currentModel == null) {
             throw new IllegalStateException("Embedding client is not configured");
         }
-        long t0 = System.currentTimeMillis();
         UsageContext.State ctx = UsageContext.snapshot();
         int estimated = TokenUsage.estimateTokens(inputs.stream().mapToInt(String::length).sum());
-        try {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("model", currentModel);
-            body.put("input", inputs.size() == 1 ? inputs.get(0) : inputs);
-            Integer dim = this.dimensions;
-            if (dim != null && dim > 0) {
-                body.put("dimensions", dim);
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            long t0 = System.currentTimeMillis();
+            try {
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("model", currentModel);
+                body.put("input", inputs.size() == 1 ? inputs.get(0) : inputs);
+                Integer dim = this.dimensions;
+                if (dim != null && dim > 0) {
+                    body.put("dimensions", dim);
+                }
+                String responseBody = client.post()
+                    .uri("/embeddings")
+                    .bodyValue(body)
+                    .retrieve()
+                    .bodyToMono(String.class)
+                    .block(Duration.ofSeconds(30));
+
+                log.info("[embedding] API call done: {} inputs, responseLen={}, elapsed={}ms",
+                    inputs.size(), responseBody != null ? responseBody.length() : 0,
+                    System.currentTimeMillis() - t0);
+
+                TokenUsage usage = extractUsage(responseBody, estimated);
+                LlmUsageRecorder.record(ctx, "bailian", currentModel, usage,
+                    System.currentTimeMillis() - t0, true, null);
+                return parseEmbeddingResponse(responseBody);
+            } catch (Exception e) {
+                long elapsed = System.currentTimeMillis() - t0;
+                if (attempt < MAX_ATTEMPTS && isRetryableNetworkError(e)) {
+                    log.warn("[embedding] network error on attempt {}/{}, retrying in {}ms: {}",
+                        attempt, MAX_ATTEMPTS, RETRY_BACKOFF_MS * attempt, e.getMessage());
+                    LlmUsageRecorder.record(ctx, "bailian", currentModel, TokenUsage.estimated(estimated, 0),
+                        elapsed, false, e.getMessage());
+                    sleepBeforeRetry(attempt);
+                    continue;
+                }
+                log.error("Embedding API call failed after {}ms: model={}, inputCount={}, attempt={}/{}",
+                    elapsed, currentModel, inputs.size(), attempt, MAX_ATTEMPTS, e);
+                LlmUsageRecorder.record(ctx, "bailian", currentModel, TokenUsage.estimated(estimated, 0),
+                    elapsed, false, e.getMessage());
+                throw new RuntimeException("Embedding API call failed: " + e.getMessage(), e);
             }
-            String responseBody = client.post()
-                .uri("/embeddings")
-                .bodyValue(body)
-                .retrieve()
-                .bodyToMono(String.class)
-                .block(Duration.ofSeconds(30));
+        }
+        throw new IllegalStateException("unreachable");
+    }
 
-            log.info("[embedding] API call done: {} inputs, responseLen={}, elapsed={}ms",
-                inputs.size(), responseBody != null ? responseBody.length() : 0,
-                System.currentTimeMillis() - t0);
+    /**
+     * 是否可重试的网络层错误：cause 链上存在 IOException
+     * （连接重置/超时拒绝/PrematureClose 等）。HTTP 响应错误不是 IOException，自然被排除。
+     *
+     * public：方便单元测试直接验证判定逻辑。
+     */
+    public static boolean isRetryableNetworkError(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            if (cur instanceof java.io.IOException) {
+                return true;
+            }
+            if (cur == cur.getCause()) {
+                return false;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
 
-            TokenUsage usage = extractUsage(responseBody, estimated);
-            LlmUsageRecorder.record(ctx, "bailian", currentModel, usage,
-                System.currentTimeMillis() - t0, true, null);
-            return parseEmbeddingResponse(responseBody);
-        } catch (Exception e) {
-            log.error("Embedding API call failed after {}ms: model={}, inputCount={}",
-                System.currentTimeMillis() - t0, currentModel, inputs.size(), e);
-            LlmUsageRecorder.record(ctx, "bailian", currentModel, TokenUsage.estimated(estimated, 0),
-                System.currentTimeMillis() - t0, false, e.getMessage());
-            throw new RuntimeException("Embedding API call failed: " + e.getMessage(), e);
+    private void sleepBeforeRetry(int attempt) {
+        try {
+            Thread.sleep(RETRY_BACKOFF_MS * attempt);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Embedding API call interrupted while retrying", ie);
         }
     }
 

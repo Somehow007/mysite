@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.somehow.mysite.ragent.llm.embedding.BaiLianEmbeddingService;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.reactive.function.client.WebClient;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -238,6 +240,76 @@ class BaiLianEmbeddingServiceTest {
                 .setBody("{\"error\":\"internal server error\"}"));
 
             assertThrows(RuntimeException.class, () -> service.embed("test"));
+        }
+    }
+
+    // ==================== 网络错误重试（僵尸连接场景） ====================
+
+    @Nested
+    @DisplayName("网络层错误重试")
+    class NetworkRetry {
+
+        @Test
+        @DisplayName("首次连接被重置后重试成功 -> 返回向量，共 2 次请求")
+        void shouldRetryOnConnectionResetAndSucceed() {
+            // 模拟僵尸连接：第一次连接直接断开（不写响应），第二次正常响应
+            mockServer.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START));
+            mockServer.enqueue(new MockResponse()
+                .setBody(buildEmbeddingResponse(new float[][]{ makeVec(1024, 0.5f) }))
+                .addHeader("Content-Type", "application/json"));
+
+            float[] vec = service.embed("今天天气真好");
+
+            assertNotNull(vec);
+            assertEquals(1024, vec.length);
+            assertEquals(0.5f, vec[0], 0.0001f);
+            assertEquals(2, mockServer.getRequestCount(), "断连后应重试并成功");
+        }
+
+        @Test
+        @DisplayName("连接持续被重置 -> 尝试 3 次后抛异常")
+        void shouldThrowAfterMaxAttempts() {
+            for (int i = 0; i < 3; i++) {
+                mockServer.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START));
+            }
+
+            assertThrows(RuntimeException.class, () -> service.embed("test"));
+            assertEquals(3, mockServer.getRequestCount(), "最多尝试 3 次");
+        }
+
+        @Test
+        @DisplayName("HTTP 500 属于响应错误 -> 不重试，只发 1 次请求")
+        void shouldNotRetryOnHttpError() {
+            mockServer.enqueue(new MockResponse().setResponseCode(500).setBody("{\"error\":\"x\"}"));
+            mockServer.enqueue(new MockResponse()
+                .setBody(buildEmbeddingResponse(new float[][]{ makeVec(1024, 0.5f) }))
+                .addHeader("Content-Type", "application/json"));
+
+            assertThrows(RuntimeException.class, () -> service.embed("test"));
+            assertEquals(1, mockServer.getRequestCount(), "HTTP 错误不应重试");
+        }
+    }
+
+    // ==================== isRetryableNetworkError 判定 ====================
+
+    @Nested
+    @DisplayName("isRetryableNetworkError")
+    class RetryableClassification {
+
+        @Test
+        @DisplayName("cause 链含 IOException -> true（连接重置场景）")
+        void ioExceptionInChainIsRetryable() {
+            Exception e = new RuntimeException("wrap",
+                new RuntimeException("recvAddress(..) failed",
+                    new IOException("Connection reset by peer")));
+            assertTrue(BaiLianEmbeddingService.isRetryableNetworkError(e));
+        }
+
+        @Test
+        @DisplayName("普通 RuntimeException -> false")
+        void plainRuntimeExceptionIsNotRetryable() {
+            assertFalse(BaiLianEmbeddingService.isRetryableNetworkError(
+                new RuntimeException("some business error")));
         }
     }
 
